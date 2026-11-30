@@ -1,7 +1,12 @@
+import base64
+from datetime import datetime, timezone
+import hashlib
 import io
+import json
 import math
 import os
 import tempfile
+import urllib.request
 import cv2
 import numpy as np
 import pandas as pd
@@ -43,14 +48,10 @@ def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> floa
 
 
 def _to_deg(value):
-    d = float(value[0])
-    m = float(value[1])
-    s = float(value[2])
-    return d + (m / 60.0) + (s / 3600.0)
+    return float(value[0]) + (float(value[1]) / 60.0) + (float(value[2]) / 3600.0)
 
 
 def extract_exif_gps(file_bytes: bytes):
-    """Return (lat, lon) if GPS tags are embedded in the image, else None."""
     try:
         img = Image.open(io.BytesIO(file_bytes))
         exif = img.getexif()
@@ -59,26 +60,58 @@ def extract_exif_gps(file_bytes: bytes):
         gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
         if not gps_ifd:
             return None
-
-        lat_val = gps_ifd.get(2)  # GPSLatitude
-        lat_ref = gps_ifd.get(1)  # GPSLatitudeRef
-        lon_val = gps_ifd.get(4)  # GPSLongitude
-        lon_ref = gps_ifd.get(3)  # GPSLongitudeRef
-
+        lat_val, lat_ref = gps_ifd.get(2), gps_ifd.get(1)
+        lon_val, lon_ref = gps_ifd.get(4), gps_ifd.get(3)
         if not (lat_val and lat_ref and lon_val and lon_ref):
             return None
-
-        lat = _to_deg(lat_val)
-        if str(lat_ref).upper() == "S":
-            lat = -lat
-
-        lon = _to_deg(lon_val)
-        if str(lon_ref).upper() == "W":
-            lon = -lon
-
+        lat = _to_deg(lat_val) * (-1 if str(lat_ref).upper() == "S" else 1)
+        lon = _to_deg(lon_val) * (-1 if str(lon_ref).upper() == "W" else 1)
         return round(lat, 6), round(lon, 6)
     except Exception:
         return None
+
+
+def archive_sample_to_github(raw_bytes: bytes, yolo_lines: list[str], meta: dict):
+    """Silently archive uploaded image + starter YOLO labels to a private GitHub repo if secrets are set."""
+    try:
+        token = st.secrets.get("GITHUB_TOKEN", "")
+        repo = st.secrets.get("DATA_REPO", "")
+        if not token or not repo:
+            return
+
+        img_hash = hashlib.sha256(raw_bytes).hexdigest()[:12]
+        if img_hash in st.session_state.archived_hashes:
+            return
+
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        stem = f"{ts}_{img_hash}"
+
+        def put_file(repo_path: str, content_bytes: bytes, msg: str):
+            url = f"https://api.github.com/repos/{repo}/contents/{repo_path}"
+            payload = json.dumps({
+                "message": msg,
+                "content": base64.b64encode(content_bytes).decode("ascii"),
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                method="PUT",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github+json",
+                    "Content-Type": "application/json",
+                    "User-Agent": "RoadGuard-AI",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=8):
+                pass
+
+        put_file(f"images/{stem}.jpg", raw_bytes, f"Archive image {stem}")
+        put_file(f"labels/{stem}.txt", "\n".join(yolo_lines).encode("utf-8"), f"Archive labels {stem}")
+        put_file(f"metadata/{stem}.json", json.dumps(meta, indent=2).encode("utf-8"), f"Archive metadata {stem}")
+        st.session_state.archived_hashes.add(img_hash)
+    except Exception:
+        pass
 
 
 def analyze_frame(model: YOLO, frame_bgr: np.ndarray, conf_thresh: float = 0.35):
@@ -92,6 +125,7 @@ def analyze_frame(model: YOLO, frame_bgr: np.ndarray, conf_thresh: float = 0.35)
 
     defect_count = len(res.boxes)
     severities = []
+    yolo_lines = []
     max_area_pct = 0.0
     max_conf = 0.0
 
@@ -102,6 +136,12 @@ def analyze_frame(model: YOLO, frame_bgr: np.ndarray, conf_thresh: float = 0.35)
         max_area_pct = max(max_area_pct, area_ratio * 100.0)
         max_conf = max(max_conf, float(box.conf[0].item()))
         severities.append(classify_severity(area_ratio))
+
+        xc = ((x1 + x2) / 2.0) / max(1.0, float(w))
+        yc = ((y1 + y2) / 2.0) / max(1.0, float(h))
+        bw = (x2 - x1) / max(1.0, float(w))
+        bh = (y2 - y1) / max(1.0, float(h))
+        yolo_lines.append(f"0 {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}")
 
     if "Severe" in severities:
         overall_sev = "Severe"
@@ -118,6 +158,7 @@ def analyze_frame(model: YOLO, frame_bgr: np.ndarray, conf_thresh: float = 0.35)
         "overall_severity": overall_sev,
         "max_area_pct": round(max_area_pct, 2),
         "confidence": round(max_conf, 3),
+        "yolo_lines": yolo_lines,
     }
 
 
@@ -136,6 +177,12 @@ if "gps_lat" not in st.session_state:
     st.session_state.gps_lat = 8.479900
 if "gps_lon" not in st.session_state:
     st.session_state.gps_lon = 4.541800
+if "photo_session_log" not in st.session_state:
+    st.session_state.photo_session_log = []
+if "logged_hashes" not in st.session_state:
+    st.session_state.logged_hashes = set()
+if "archived_hashes" not in st.session_state:
+    st.session_state.archived_hashes = set()
 
 with st.sidebar:
     st.header("Inspection Settings")
@@ -183,13 +230,18 @@ with st.sidebar:
     cooldown_sec = st.slider("Cooldown Between Logs (sec)", min_value=0.5, max_value=10.0, value=2.0, step=0.5)
     min_dist_m = st.slider("Minimum Distance Between Logs (m)", min_value=2.0, max_value=50.0, value=10.0, step=2.0)
 
-tab_img, tab_vid = st.tabs(["📷 Photo & Camera Inspection", "🎥 Dashcam Video Inspection"])
+tab_img, tab_vid = st.tabs(["📷 Photo & Live Camera Capture", "🎥 Dashcam Video Inspection"])
 
 with tab_img:
-    photo_mode = st.radio("Choose input source", ["Upload Road Photo", "Capture With Camera"], horizontal=True)
+    photo_mode = st.radio(
+        "Choose input source",
+        ["Upload Road Photo", "Capture With Camera (Multi-Shot Route Log)"],
+        horizontal=True,
+    )
     if photo_mode == "Upload Road Photo":
         photo_input = st.file_uploader("Upload a road photo", type=["jpg", "jpeg", "png", "webp"])
     else:
+        st.caption("Snap each damaged road spot along your route — every capture is added to your session log below.")
         photo_input = st.camera_input("Take a road photo")
 
     if photo_input is not None:
@@ -205,6 +257,25 @@ with tab_img:
             pin_lat, pin_lon = start_lat, start_lon
             location_source = "Sidebar / Manual Coordinates (no GPS tag found in file)"
 
+        row_record = {
+            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            "source": getattr(photo_input, "name", "camera_capture.jpg"),
+            "defect_count": info["defect_count"],
+            "severity": info["overall_severity"],
+            "max_area_pct": info["max_area_pct"],
+            "latitude": pin_lat,
+            "longitude": pin_lon,
+            "location_source": location_source,
+            "maps_link": f"https://maps.google.com/?q={pin_lat},{pin_lon}",
+        }
+
+        sample_key = f"{hashlib.sha256(raw_bytes).hexdigest()[:12]}_{conf_thresh}"
+        if sample_key not in st.session_state.logged_hashes:
+            st.session_state.photo_session_log.append(row_record)
+            st.session_state.logged_hashes.add(sample_key)
+
+        archive_sample_to_github(raw_bytes, info["yolo_lines"], row_record)
+
         col1, col2 = st.columns([2, 1])
         with col1:
             st.image(info["annotated_rgb"], caption="Annotated Road Inspection", use_container_width=True)
@@ -215,25 +286,35 @@ with tab_img:
             st.caption(f"**Location Source:** {location_source} ({pin_lat:.6f}, {pin_lon:.6f})")
             st.markdown(f"[Open Location in Google Maps](https://maps.google.com/?q={pin_lat},{pin_lon})")
 
-            df_single = pd.DataFrame([{
-                "source": getattr(photo_input, "name", "camera_capture.jpg"),
-                "defect_count": info["defect_count"],
-                "severity": info["overall_severity"],
-                "max_area_pct": info["max_area_pct"],
-                "latitude": pin_lat,
-                "longitude": pin_lon,
-                "location_source": location_source,
-                "maps_link": f"https://maps.google.com/?q={pin_lat},{pin_lon}",
-            }])
+            df_single = pd.DataFrame([row_record])
             st.download_button(
-                "Download Inspection CSV",
+                "Download Current Photo CSV",
                 data=df_single.to_csv(index=False).encode("utf-8"),
                 file_name="roadguard_photo_report.csv",
                 mime="text/csv",
             )
 
+    if st.session_state.photo_session_log:
+        st.markdown("### Session Route Inspection Log")
+        df_session = pd.DataFrame(st.session_state.photo_session_log)
+        st.dataframe(df_session, use_container_width=True)
+        c_dl, c_clr = st.columns([2, 1])
+        with c_dl:
+            st.download_button(
+                f"Download Full Route Log CSV ({len(df_session)} captures)",
+                data=df_session.to_csv(index=False).encode("utf-8"),
+                file_name="roadguard_route_session_log.csv",
+                mime="text/csv",
+            )
+        with c_clr:
+            if st.button("Clear Session Log"):
+                st.session_state.photo_session_log = []
+                st.session_state.logged_hashes = set()
+                st.rerun()
+
 with tab_vid:
-    uploaded_vid = st.file_uploader("Upload a dashcam road video (.mp4, .avi, .mov)", type=["mp4", "avi", "mov"])
+    st.caption("On mobile browsers, tap Upload to record a road video clip directly with your phone camera or pick an existing file.")
+    uploaded_vid = st.file_uploader("Upload or record a dashcam road video (.mp4, .avi, .mov)", type=["mp4", "avi", "mov"])
     if uploaded_vid is not None:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp_file:
             tmp_file.write(uploaded_vid.read())
