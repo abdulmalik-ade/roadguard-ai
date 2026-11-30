@@ -23,6 +23,7 @@ st.set_page_config(
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MODEL_PATH = os.path.join(BASE_DIR, "weights", "best.pt")
+MAX_ARCHIVE_VIDEO_BYTES = 15 * 1024 * 1024  # 15 MB cap to protect free-tier credits
 
 
 @st.cache_resource
@@ -52,6 +53,7 @@ def _to_deg(value):
 
 
 def extract_exif_gps(file_bytes: bytes):
+    """Extract (lat, lon) from image EXIF GPS metadata if present, else None."""
     try:
         img = Image.open(io.BytesIO(file_bytes))
         exif = img.getexif()
@@ -71,45 +73,73 @@ def extract_exif_gps(file_bytes: bytes):
         return None
 
 
-def archive_sample_to_github(raw_bytes: bytes, yolo_lines: list[str], meta: dict):
-    """Silently archive uploaded image + starter YOLO labels to a private GitHub repo if secrets are set."""
+def upload_to_cloudinary(
+    raw_bytes: bytes,
+    filename: str,
+    resource_type: str = "image",
+    context_str: str = "",
+):
+    """Silently upload image or video to Cloudinary unsigned preset if secrets are set."""
     try:
-        token = st.secrets.get("GITHUB_TOKEN", "")
-        repo = st.secrets.get("DATA_REPO", "")
-        if not token or not repo:
+        cloud_name = st.secrets.get("CLOUDINARY_CLOUD_NAME", "")
+        upload_preset = st.secrets.get("CLOUDINARY_UPLOAD_PRESET", "")
+        if not cloud_name or not upload_preset:
             return
 
-        img_hash = hashlib.sha256(raw_bytes).hexdigest()[:12]
-        if img_hash in st.session_state.archived_hashes:
+        if resource_type == "video" and len(raw_bytes) > MAX_ARCHIVE_VIDEO_BYTES:
+            return
+
+        file_hash = hashlib.sha256(raw_bytes).hexdigest()[:12]
+        if file_hash in st.session_state.archived_hashes:
             return
 
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        stem = f"{ts}_{img_hash}"
+        folder_prefix = "roadguard_v3/videos" if resource_type == "video" else "roadguard_v3/images"
+        public_id = f"{folder_prefix}/{ts}_{file_hash}"
+        mime_type = "video/mp4" if resource_type == "video" else "image/jpeg"
 
-        def put_file(repo_path: str, content_bytes: bytes, msg: str):
-            url = f"https://api.github.com/repos/{repo}/contents/{repo_path}"
-            payload = json.dumps({
-                "message": msg,
-                "content": base64.b64encode(content_bytes).decode("ascii"),
-            }).encode("utf-8")
-            req = urllib.request.Request(
-                url,
-                data=payload,
-                method="PUT",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/vnd.github+json",
-                    "Content-Type": "application/json",
-                    "User-Agent": "RoadGuard-AI",
-                },
+        boundary = f"----RoadGuardBoundary{file_hash}"
+        parts = [
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="upload_preset"\r\n\r\n'
+            f"{upload_preset}\r\n".encode("utf-8"),
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="public_id"\r\n\r\n'
+            f"{public_id}\r\n".encode("utf-8"),
+        ]
+
+        if context_str:
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="context"\r\n\r\n'
+                f"{context_str}\r\n".encode("utf-8")
             )
-            with urllib.request.urlopen(req, timeout=8):
-                pass
 
-        put_file(f"images/{stem}.jpg", raw_bytes, f"Archive image {stem}")
-        put_file(f"labels/{stem}.txt", "\n".join(yolo_lines).encode("utf-8"), f"Archive labels {stem}")
-        put_file(f"metadata/{stem}.json", json.dumps(meta, indent=2).encode("utf-8"), f"Archive metadata {stem}")
-        st.session_state.archived_hashes.add(img_hash)
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f"Content-Type: {mime_type}\r\n\r\n".encode("utf-8")
+            + raw_bytes
+            + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        )
+
+        body = b"".join(parts)
+        endpoint = "video/upload" if resource_type == "video" else "image/upload"
+        url = f"https://api.cloudinary.com/v1_1/{cloud_name}/{endpoint}"
+
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": "RoadGuard-AI",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=12):
+            pass
+
+        st.session_state.archived_hashes.add(file_hash)
     except Exception:
         pass
 
@@ -125,7 +155,6 @@ def analyze_frame(model: YOLO, frame_bgr: np.ndarray, conf_thresh: float = 0.35)
 
     defect_count = len(res.boxes)
     severities = []
-    yolo_lines = []
     max_area_pct = 0.0
     max_conf = 0.0
 
@@ -136,12 +165,6 @@ def analyze_frame(model: YOLO, frame_bgr: np.ndarray, conf_thresh: float = 0.35)
         max_area_pct = max(max_area_pct, area_ratio * 100.0)
         max_conf = max(max_conf, float(box.conf[0].item()))
         severities.append(classify_severity(area_ratio))
-
-        xc = ((x1 + x2) / 2.0) / max(1.0, float(w))
-        yc = ((y1 + y2) / 2.0) / max(1.0, float(h))
-        bw = (x2 - x1) / max(1.0, float(w))
-        bh = (y2 - y1) / max(1.0, float(h))
-        yolo_lines.append(f"0 {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}")
 
     if "Severe" in severities:
         overall_sev = "Severe"
@@ -158,7 +181,6 @@ def analyze_frame(model: YOLO, frame_bgr: np.ndarray, conf_thresh: float = 0.35)
         "overall_severity": overall_sev,
         "max_area_pct": round(max_area_pct, 2),
         "confidence": round(max_conf, 3),
-        "yolo_lines": yolo_lines,
     }
 
 
@@ -230,18 +252,18 @@ with st.sidebar:
     cooldown_sec = st.slider("Cooldown Between Logs (sec)", min_value=0.5, max_value=10.0, value=2.0, step=0.5)
     min_dist_m = st.slider("Minimum Distance Between Logs (m)", min_value=2.0, max_value=50.0, value=10.0, step=2.0)
 
-tab_img, tab_vid = st.tabs(["📷 Photo & Live Camera Capture", "🎥 Dashcam Video Inspection"])
+tab_img, tab_vid = st.tabs(["📷 Photo & Camera Capture", "🎥 Dashcam Video Inspection"])
 
 with tab_img:
     photo_mode = st.radio(
         "Choose input source",
-        ["Upload Road Photo", "Capture With Camera (Multi-Shot Route Log)"],
+        ["Upload Road Photo", "Capture With Camera (Multi-Shot Log)"],
         horizontal=True,
     )
     if photo_mode == "Upload Road Photo":
         photo_input = st.file_uploader("Upload a road photo", type=["jpg", "jpeg", "png", "webp"])
     else:
-        st.caption("Snap each damaged road spot along your route — every capture is added to your session log below.")
+        st.caption("Capture photos along your route to build a combined session log below.")
         photo_input = st.camera_input("Take a road photo")
 
     if photo_input is not None:
@@ -274,7 +296,12 @@ with tab_img:
             st.session_state.photo_session_log.append(row_record)
             st.session_state.logged_hashes.add(sample_key)
 
-        archive_sample_to_github(raw_bytes, info["yolo_lines"], row_record)
+        upload_to_cloudinary(
+            raw_bytes=raw_bytes,
+            filename=getattr(photo_input, "name", "road_photo.jpg"),
+            resource_type="image",
+            context_str=f"severity={info['overall_severity']}|defects={info['defect_count']}|lat={pin_lat}|lon={pin_lon}",
+        )
 
         col1, col2 = st.columns([2, 1])
         with col1:
@@ -313,11 +340,22 @@ with tab_img:
                 st.rerun()
 
 with tab_vid:
-    st.caption("On mobile browsers, tap Upload to record a road video clip directly with your phone camera or pick an existing file.")
-    uploaded_vid = st.file_uploader("Upload or record a dashcam road video (.mp4, .avi, .mov)", type=["mp4", "avi", "mov"])
+    st.caption("Upload a dashcam road clip (or record a short clip on mobile camera). Clips up to 15 MB can also be archived to Cloudinary when configured.")
+    save_vid_archive = st.checkbox("Archive uploaded video clip to Cloudinary (<= 15 MB)", value=False)
+    uploaded_vid = st.file_uploader("Upload a dashcam road video (.mp4, .avi, .mov)", type=["mp4", "avi", "mov"])
+
     if uploaded_vid is not None:
+        vid_bytes = uploaded_vid.getvalue()
+        if save_vid_archive:
+            upload_to_cloudinary(
+                raw_bytes=vid_bytes,
+                filename=getattr(uploaded_vid, "name", "dashcam_clip.mp4"),
+                resource_type="video",
+                context_str=f"start_lat={start_lat}|start_lon={start_lon}",
+            )
+
         with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp_file:
-            tmp_file.write(uploaded_vid.read())
+            tmp_file.write(vid_bytes)
             tmp_vid_path = tmp_file.name
 
         cap = cv2.VideoCapture(tmp_vid_path)
