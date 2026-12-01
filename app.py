@@ -1,6 +1,7 @@
-from datetime import datetime, timezone
+from datetime import datetime
 import hashlib
 import io
+import json
 import math
 import os
 import tempfile
@@ -22,11 +23,16 @@ st.set_page_config(
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MODEL_PATH = os.path.join(BASE_DIR, "weights", "best.pt")
 MAX_CLOUDINARY_FRAMES_PER_SESSION = 40
+MAX_RECORD_SECONDS = 60  # Current free-hosting cap per recorded clip
 
 
 @st.cache_resource
 def load_detector(model_path: str):
     return YOLO(model_path)
+
+
+def local_now_str(fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
+    return datetime.now().astimezone().strftime(fmt)
 
 
 def classify_severity(area_ratio: float) -> str:
@@ -57,7 +63,6 @@ def _gps_rational_to_degrees(rational_dms) -> float:
 
 
 def extract_exif_gps(image_bytes: bytes):
-    """Return (latitude, longitude) from image EXIF metadata if present, else None."""
     try:
         pil_image = Image.open(io.BytesIO(image_bytes))
         exif_data = pil_image.getexif()
@@ -86,7 +91,7 @@ def extract_exif_gps(image_bytes: bytes):
 
 
 def archive_detected_frame_to_cloudinary(frame_bgr: np.ndarray, context_metadata: str):
-    """Archive only frames containing detected potholes to Cloudinary when configured."""
+    """Archive only frames where a pothole is detected (never saves full videos)."""
     try:
         cloud_name = st.secrets.get("CLOUDINARY_CLOUD_NAME", "")
         upload_preset = st.secrets.get("CLOUDINARY_UPLOAD_PRESET", "")
@@ -115,15 +120,15 @@ def archive_detected_frame_to_cloudinary(frame_bgr: np.ndarray, context_metadata
         if frame_hash in st.session_state.archived_frame_hashes:
             return
 
-        utc_stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        public_id = f"roadguard_v3/detections/{utc_stamp}_{frame_hash}"
+        stamp = local_now_str("%Y%m%d_%H%M%S")
+        public_id = f"roadguard_v3/detections/{stamp}_{frame_hash}"
         boundary = f"----RoadGuardFrame{frame_hash}"
 
         multipart_body = b"".join([
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"upload_preset\"\r\n\r\n{upload_preset}\r\n".encode("utf-8"),
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"public_id\"\r\n\r\n{public_id}\r\n".encode("utf-8"),
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"context\"\r\n\r\n{context_metadata}\r\n".encode("utf-8"),
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{utc_stamp}_{frame_hash}.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".encode("utf-8"),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{stamp}_{frame_hash}.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".encode("utf-8"),
             frame_bytes,
             f"\r\n--{boundary}--\r\n".encode("utf-8"),
         ])
@@ -146,6 +151,26 @@ def archive_detected_frame_to_cloudinary(frame_bgr: np.ndarray, context_metadata
         pass
 
 
+def speak_detection(severity: str, muted: bool):
+    if muted or severity == "None":
+        return
+    phrase = f"Pothole detected. Severity {severity}."
+    safe_phrase = phrase.replace("'", "").replace('"', "")
+    components.html(
+        f"""
+        <script>
+        if ('speechSynthesis' in window) {{
+          window.speechSynthesis.cancel();
+          const utterance = new SpeechSynthesisUtterance("{safe_phrase}");
+          utterance.rate = 1.05;
+          window.speechSynthesis.speak(utterance);
+        }}
+        </script>
+        """,
+        height=0,
+    )
+
+
 def inspect_road_frame(detector: YOLO, frame_bgr: np.ndarray, confidence_threshold: float = 0.35):
     prediction = detector.predict(
         source=frame_bgr, imgsz=512, conf=confidence_threshold, verbose=False
@@ -159,14 +184,12 @@ def inspect_road_frame(detector: YOLO, frame_bgr: np.ndarray, confidence_thresho
     pothole_count = len(prediction.boxes)
     box_severities = []
     largest_area_pct = 0.0
-    highest_conf = 0.0
 
     for detection in prediction.boxes:
         x1, y1, x2, y2 = detection.xyxy[0].tolist()
         box_area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
         area_ratio = box_area / total_frame_area
         largest_area_pct = max(largest_area_pct, area_ratio * 100.0)
-        highest_conf = max(highest_conf, float(detection.conf[0].item()))
         box_severities.append(classify_severity(area_ratio))
 
     if "Severe" in box_severities:
@@ -184,7 +207,6 @@ def inspect_road_frame(detector: YOLO, frame_bgr: np.ndarray, confidence_thresho
         "pothole_count": pothole_count,
         "overall_severity": overall_severity,
         "largest_area_pct": round(largest_area_pct, 2),
-        "highest_conf": round(highest_conf, 3),
     }
 
 
@@ -207,13 +229,59 @@ def render_inspection_summary(
     col1.metric("Potholes Found", pothole_count)
     col2.metric("Severity", severity)
     col3.metric("Largest Area", f"{largest_area_pct}%")
-    col4.metric("Time", captured_time)
+    col4.metric("Device Time", captured_time)
     st.caption(f"Location: {latitude:.6f}, {longitude:.6f} ({location_source})")
     st.markdown(f"[Open in Google Maps](https://maps.google.com/?q={latitude},{longitude})")
 
 
 st.title("🛣️ RoadGuard AI")
-st.caption("Road pothole detection, severity grading, and route logging.")
+st.caption(f"Device Time: {local_now_str('%I:%M:%S %p · %b %d, %Y')}")
+
+# Request browser location & warm up speech API on load, and sync GPS coordinates via query params
+gps_sync_html = """
+<div style="font-family: sans-serif; font-size: 12px; color: #aaa;">
+  <span id="rg-gps-status">Requesting location permission...</span>
+  <button type="button" onclick="requestGpsNow()" style="margin-left:6px; padding:2px 8px; border-radius:4px; border:1px solid #666; background:#222; color:#fff; cursor:pointer;">
+    Refresh GPS
+  </button>
+</div>
+<script>
+function pushCoordsToUrl(lat, lon) {
+  try {
+    const parentUrl = new URL(window.parent.location.href);
+    parentUrl.searchParams.set("lat", lat);
+    parentUrl.searchParams.set("lon", lon);
+    window.parent.history.replaceState({}, "", parentUrl.toString());
+  } catch (e) {}
+}
+
+function requestGpsNow() {
+  const el = document.getElementById("rg-gps-status");
+  if (!navigator.geolocation) {
+    el.innerText = "Location not supported on this device/browser.";
+    return;
+  }
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      const lat = pos.coords.latitude.toFixed(6);
+      const lon = pos.coords.longitude.toFixed(6);
+      el.innerHTML = `GPS Active: <b>${lat}, ${lon}</b>`;
+      pushCoordsToUrl(lat, lon);
+    },
+    () => {
+      el.innerText = "Location permission denied/unavailable — using manual coordinates.";
+    },
+    { enableHighAccuracy: true, timeout: 8000 }
+  );
+}
+
+if ("speechSynthesis" in window) {
+  window.speechSynthesis.getVoices();
+}
+window.addEventListener("load", requestGpsNow);
+requestGpsNow();
+</script>
+"""
 
 active_model_path = DEFAULT_MODEL_PATH if os.path.exists(DEFAULT_MODEL_PATH) else "yolov8n.pt"
 detector = load_detector(active_model_path)
@@ -221,6 +289,7 @@ detector = load_detector(active_model_path)
 for state_key, default_val in [
     ("pinned_lat", 8.479900),
     ("pinned_lon", 4.541800),
+    ("location_source", "Default / Manual Pin"),
     ("camera_session_rows", []),
     ("archived_frame_hashes", set()),
     ("cloudinary_uploads_count", 0),
@@ -228,57 +297,49 @@ for state_key, default_val in [
     if state_key not in st.session_state:
         st.session_state[state_key] = default_val
 
+# Apply live GPS coordinates from browser query params if present
+q_lat = st.query_params.get("lat")
+q_lon = st.query_params.get("lon")
+if q_lat and q_lon:
+    try:
+        parsed_lat = round(float(q_lat), 6)
+        parsed_lon = round(float(q_lon), 6)
+        if -90.0 <= parsed_lat <= 90.0 and -180.0 <= parsed_lon <= 180.0:
+            st.session_state.pinned_lat = parsed_lat
+            st.session_state.pinned_lon = parsed_lon
+            st.session_state.location_source = "Device GPS"
+    except ValueError:
+        pass
+
 with st.sidebar:
     st.header("Settings")
     confidence_threshold = st.slider(
         "Sensitivity", min_value=0.15, max_value=0.80, value=0.35, step=0.05
     )
-    archive_detections = st.checkbox(
-        "Save detected frames to cloud", value=True
-    )
+
+    voice_muted = st.toggle("Mute Voice Alerts", value=False)
+    archive_detections = st.checkbox("Save detected pothole frames to cloud", value=True)
 
     st.subheader("Location")
-    components.html(
-        """
-        <div style="font-family: sans-serif; font-size: 13px;">
-          <button onclick="fetchBrowserGps()" style="padding: 6px 10px; border-radius: 6px; border: 1px solid #ccc; cursor: pointer;">
-            📍 Get Current GPS
-          </button>
-          <p id="gps-status" style="margin: 6px 0 0 0; color: #888;"></p>
-        </div>
-        <script>
-        function fetchBrowserGps() {
-          const statusEl = document.getElementById("gps-status");
-          if (!navigator.geolocation) {
-            statusEl.innerText = "GPS unavailable.";
-            return;
-          }
-          statusEl.innerText = "Fetching GPS...";
-          navigator.geolocation.getCurrentPosition(
-            (pos) => {
-              const lat = pos.coords.latitude.toFixed(6);
-              const lon = pos.coords.longitude.toFixed(6);
-              statusEl.innerHTML = `<b>${lat}, ${lon}</b>`;
-            },
-            () => {
-              statusEl.innerText = "Permission denied or unavailable.";
-            },
-            { enableHighAccuracy: true, timeout: 8000 }
-          );
-        }
-        </script>
-        """,
-        height=65,
-    )
+    components.html(gps_sync_html, height=42)
 
-    pinned_lat = st.number_input(
+    manual_lat = st.number_input(
         "Latitude", value=float(st.session_state.pinned_lat), format="%.6f"
     )
-    pinned_lon = st.number_input(
+    manual_lon = st.number_input(
         "Longitude", value=float(st.session_state.pinned_lon), format="%.6f"
     )
-    st.session_state.pinned_lat = pinned_lat
-    st.session_state.pinned_lon = pinned_lon
+    if (
+        round(float(manual_lat), 6) != round(float(st.session_state.pinned_lat), 6)
+        or round(float(manual_lon), 6) != round(float(st.session_state.pinned_lon), 6)
+    ):
+        st.session_state.pinned_lat = round(float(manual_lat), 6)
+        st.session_state.pinned_lon = round(float(manual_lon), 6)
+        st.session_state.location_source = "Manual Pin"
+
+    pinned_lat = st.session_state.pinned_lat
+    pinned_lon = st.session_state.pinned_lon
+    location_source = st.session_state.location_source
 
     log_cooldown_sec = st.slider(
         "Log Cooldown (sec)", min_value=0.5, max_value=10.0, value=2.0, step=0.5
@@ -287,75 +348,138 @@ with st.sidebar:
         "Min Distance (m)", min_value=2.0, max_value=50.0, value=10.0, step=2.0
     )
 
-tab_camera, tab_video, tab_photo = st.tabs(
-    ["📸 Camera Shot", "🎥 Video Clip", "🖼️ Photo Upload"]
+tab_recorder, tab_video, tab_photo = st.tabs(
+    ["🎥 Video Recorder", "📁 Video Upload", "🖼️ Photo Upload"]
 )
 
-with tab_camera:
-    camera_capture = st.camera_input("Take a road photo")
-    if camera_capture is not None:
-        capture_bytes = camera_capture.getvalue()
-        frame_bgr = decode_image_bytes(capture_bytes)
-        result = inspect_road_frame(detector, frame_bgr, confidence_threshold=confidence_threshold)
-        display_time = datetime.now().strftime("%H:%M:%S")
-        utc_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+with tab_recorder:
+    st.info(
+        f"Current hosting stage supports browser video recording up to **{MAX_RECORD_SECONDS} seconds** per clip "
+        "(when supported by your browser/permissions). If video recording cannot run in your browser or hosting environment, "
+        "use **Video Upload** or **Photo Upload**."
+    )
 
-        if result["pothole_count"] > 0 and archive_detections:
-            archive_detected_frame_to_cloudinary(
-                result["annotated_bgr"],
-                f"source=camera|severity={result['overall_severity']}|potholes={result['pothole_count']}|lat={pinned_lat}|lon={pinned_lon}",
-            )
+    recorder_html = f"""
+    <div style="font-family: sans-serif; border: 1px solid #333; border-radius: 8px; padding: 12px; background: #161616; color: #eee;">
+      <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+        <button id="btnStartRec" type="button" onclick="startRecording()" style="padding:8px 14px; border-radius:6px; border:none; background:#e11d48; color:#fff; cursor:pointer; font-weight:600;">
+          ● Start Recording (Max {MAX_RECORD_SECONDS}s)
+        </button>
+        <button id="btnStopRec" type="button" onclick="stopRecording()" disabled style="padding:8px 14px; border-radius:6px; border:1px solid #666; background:#2a2a2a; color:#fff; cursor:pointer;">
+          ■ Stop Recording
+        </button>
+        <span id="recTimer" style="font-size:13px; color:#fbbf24;">0s / {MAX_RECORD_SECONDS}s</span>
+      </div>
+      <p id="recStatus" style="margin:8px 0; font-size:13px; color:#bbb;">
+        Tap <b>Start Recording</b> to request camera permission and record a road clip.
+      </p>
+      <video id="recPreview" controls playsinline muted style="width:100%; max-height:320px; border-radius:6px; background:#000; display:none;"></video>
+      <div id="downloadWrap" style="margin-top:8px; display:none;">
+        <a id="downloadClipLink" download="roadguard_recorded_clip.webm" style="color:#38bdf8; font-size:13px;">
+          ⬇ Download Recorded Clip (.webm) — then upload it in the Video Upload tab to analyze
+        </a>
+      </div>
+    </div>
+    <script>
+    let mediaRecorder = null;
+    let recordedChunks = [];
+    let timerInterval = null;
+    let elapsedRecSec = 0;
+    let activeStream = null;
 
-        st.image(result["annotated_rgb"], use_container_width=True)
-        render_inspection_summary(
-            pothole_count=result["pothole_count"],
-            severity=result["overall_severity"],
-            largest_area_pct=result["largest_area_pct"],
-            captured_time=display_time,
-            latitude=pinned_lat,
-            longitude=pinned_lon,
-            location_source="Manual / Device Pin",
-        )
+    async function startRecording() {{
+      const statusEl = document.getElementById("recStatus");
+      const timerEl = document.getElementById("recTimer");
+      const startBtn = document.getElementById("btnStartRec");
+      const stopBtn = document.getElementById("btnStopRec");
+      const videoEl = document.getElementById("recPreview");
+      const dlWrap = document.getElementById("downloadWrap");
+      const dlLink = document.getElementById("downloadClipLink");
 
-        log_row = {
-            "time": utc_timestamp,
-            "potholes": result["pothole_count"],
-            "severity": result["overall_severity"],
-            "largest_area_pct": result["largest_area_pct"],
-            "latitude": round(pinned_lat, 6),
-            "longitude": round(pinned_lon, 6),
-        }
-        if (
-            not st.session_state.camera_session_rows
-            or st.session_state.camera_session_rows[-1]["time"] != utc_timestamp
-        ):
-            st.session_state.camera_session_rows.append(log_row)
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {{
+        statusEl.innerHTML = "<span style='color:#f87171;'>Video recording cannot be done in this browser/context (MediaRecorder or camera API unavailable). Please use Video Upload or Photo Upload.</span>";
+        return;
+      }}
 
-    if st.session_state.camera_session_rows:
-        st.markdown("### Session Log")
-        df_camera = pd.DataFrame(st.session_state.camera_session_rows)
-        st.dataframe(df_camera, use_container_width=True)
-        dl_col, clr_col = st.columns([3, 1])
-        with dl_col:
-            st.download_button(
-                "Download CSV",
-                data=df_camera.to_csv(index=False).encode("utf-8"),
-                file_name="roadguard_camera_log.csv",
-                mime="text/csv",
-            )
-        with clr_col:
-            if st.button("Clear Log"):
-                st.session_state.camera_session_rows = []
-                st.rerun()
+      try {{
+        activeStream = await navigator.mediaDevices.getUserMedia({{
+          video: {{ facingMode: {{ ideal: "environment" }} }},
+          audio: false
+        }});
+        videoEl.srcObject = activeStream;
+        videoEl.style.display = "block";
+        videoEl.muted = true;
+        await videoEl.play();
+
+        recordedChunks = [];
+        elapsedRecSec = 0;
+        timerEl.innerText = `0s / {MAX_RECORD_SECONDS}s`;
+        dlWrap.style.display = "none";
+
+        const options = MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
+          ? {{ mimeType: "video/webm;codecs=vp8" }}
+          : {{}};
+        mediaRecorder = new MediaRecorder(activeStream, options);
+
+        mediaRecorder.ondataavailable = (ev) => {{
+          if (ev.data && ev.data.size > 0) recordedChunks.push(ev.data);
+        }};
+
+        mediaRecorder.onstop = () => {{
+          clearInterval(timerInterval);
+          if (activeStream) {{
+            activeStream.getTracks().forEach(t => t.stop());
+            activeStream = null;
+          }}
+          const blob = new Blob(recordedChunks, {{ type: mediaRecorder.mimeType || "video/webm" }});
+          const url = URL.createObjectURL(blob);
+          videoEl.srcObject = null;
+          videoEl.src = url;
+          videoEl.muted = false;
+          videoEl.controls = true;
+          dlLink.href = url;
+          dlWrap.style.display = "block";
+          startBtn.disabled = false;
+          stopBtn.disabled = true;
+          statusEl.innerText = "Recording finished. Download the clip or upload it in Video Upload to analyze potholes.";
+        }};
+
+        mediaRecorder.start(250);
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+        statusEl.innerText = "Recording road video...";
+
+        timerInterval = setInterval(() => {{
+          elapsedRecSec += 1;
+          timerEl.innerText = `${{elapsedRecSec}}s / {MAX_RECORD_SECONDS}s`;
+          if (elapsedRecSec >= {MAX_RECORD_SECONDS}) {{
+            stopRecording();
+          }}
+        }}, 1000);
+      }} catch (err) {{
+        statusEl.innerHTML = `<span style='color:#f87171;'>Video recording cannot be done due to camera permission or device restriction (${{err.name || err}}). Use Video Upload or Photo Upload instead.</span>`;
+      }}
+    }}
+
+    function stopRecording() {{
+      clearInterval(timerInterval);
+      if (mediaRecorder && mediaRecorder.state !== "inactive") {{
+        mediaRecorder.stop();
+      }}
+    }}
+    </script>
+    """
+    components.html(recorder_html, height=430)
 
 with tab_video:
-    st.caption("Record a video clip with your phone camera or select a video file.")
+    st.caption("Upload a recorded or dashcam video clip (.mp4, .avi, .mov, .webm).")
     video_upload = st.file_uploader(
-        "Record or upload video", type=["mp4", "avi", "mov"]
+        "Upload road video", type=["mp4", "avi", "mov", "webm"]
     )
 
     if video_upload is not None:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as temp_vid:
+        suffix = os.path.splitext(video_upload.name)[1] or ".mp4"
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_vid:
             temp_vid.write(video_upload.read())
             temp_vid_path = temp_vid.name
 
@@ -368,6 +492,7 @@ with tab_video:
         last_event_coord = None
         video_events = []
         sample_previews = []
+        highest_seen_severity = "None"
 
         while True:
             read_ok, frame = cap.read()
@@ -386,16 +511,22 @@ with tab_video:
                 )
 
                 if result["pothole_count"] > 0:
+                    sev = result["overall_severity"]
+                    if sev == "Severe" or (
+                        sev == "Moderate" and highest_seen_severity != "Severe"
+                    ) or (sev == "Minor" and highest_seen_severity == "None"):
+                        highest_seen_severity = sev
+
                     if len(sample_previews) < 6:
                         sample_previews.append((
-                            f"{elapsed_sec:.1f}s · {result['overall_severity']}",
+                            f"{elapsed_sec:.1f}s · {sev}",
                             result["annotated_rgb"],
                         ))
 
                     if archive_detections:
                         archive_detected_frame_to_cloudinary(
                             result["annotated_bgr"],
-                            f"source=video|t_sec={elapsed_sec:.1f}|severity={result['overall_severity']}|potholes={result['pothole_count']}|lat={round(est_lat,6)}|lon={round(est_lon,6)}",
+                            f"source=video|t_sec={elapsed_sec:.1f}|severity={sev}|potholes={result['pothole_count']}|lat={round(est_lat,6)}|lon={round(est_lon,6)}",
                         )
 
                     moved_enough = (
@@ -411,10 +542,12 @@ with tab_video:
                     cooldown_elapsed = (elapsed_sec - last_event_time) >= log_cooldown_sec
 
                     if moved_enough and cooldown_elapsed:
+                        event_time_label = local_now_str("%H:%M:%S")
                         video_events.append({
                             "timeframe_sec": round(elapsed_sec, 2),
+                            "logged_at": event_time_label,
                             "potholes": result["pothole_count"],
-                            "severity": result["overall_severity"],
+                            "severity": sev,
                             "largest_area_pct": result["largest_area_pct"],
                             "latitude": round(est_lat, 6),
                             "longitude": round(est_lon, 6),
@@ -429,6 +562,8 @@ with tab_video:
         if os.path.exists(temp_vid_path):
             os.remove(temp_vid_path)
 
+        speak_detection(highest_seen_severity, voice_muted)
+
         st.markdown("### Video Inspection Summary")
         m1, m2, m3 = st.columns(3)
         m1.metric("Logged Events", len(video_events))
@@ -436,16 +571,8 @@ with tab_video:
             "Total Potholes",
             int(sum(ev["potholes"] for ev in video_events)) if video_events else 0,
         )
-        m3.metric(
-            "Highest Severity",
-            "Severe"
-            if any(ev["severity"] == "Severe" for ev in video_events)
-            else "Moderate"
-            if any(ev["severity"] == "Moderate" for ev in video_events)
-            else "Minor"
-            if video_events
-            else "None",
-        )
+        m3.metric("Highest Severity", highest_seen_severity)
+        st.caption(f"Location: {pinned_lat:.6f}, {pinned_lon:.6f} ({location_source})")
 
         if sample_previews:
             preview_cols = st.columns(min(3, len(sample_previews)))
@@ -464,26 +591,28 @@ with tab_video:
             )
 
 with tab_photo:
-    photo_upload = st.file_uploader("Upload image", type=["jpg", "jpeg", "png", "webp"])
+    photo_upload = st.file_uploader("Upload road photo", type=["jpg", "jpeg", "png", "webp"])
     if photo_upload is not None:
         photo_bytes = photo_upload.getvalue()
         frame_bgr = decode_image_bytes(photo_bytes)
         result = inspect_road_frame(detector, frame_bgr, confidence_threshold=confidence_threshold)
-        display_time = datetime.now().strftime("%H:%M:%S")
+        display_time = local_now_str("%H:%M:%S")
 
         exif_gps = extract_exif_gps(photo_bytes)
         if exif_gps is not None:
             pin_lat, pin_lon = exif_gps
-            location_label = "Photo EXIF GPS"
+            photo_loc_source = "Photo EXIF GPS"
         else:
             pin_lat, pin_lon = pinned_lat, pinned_lon
-            location_label = "Manual / Device Pin"
+            photo_loc_source = location_source
 
-        if result["pothole_count"] > 0 and archive_detections:
-            archive_detected_frame_to_cloudinary(
-                result["annotated_bgr"],
-                f"source=upload|severity={result['overall_severity']}|potholes={result['pothole_count']}|lat={pin_lat}|lon={pin_lon}",
-            )
+        if result["pothole_count"] > 0:
+            speak_detection(result["overall_severity"], voice_muted)
+            if archive_detections:
+                archive_detected_frame_to_cloudinary(
+                    result["annotated_bgr"],
+                    f"source=upload|severity={result['overall_severity']}|potholes={result['pothole_count']}|lat={pin_lat}|lon={pin_lon}",
+                )
 
         st.image(result["annotated_rgb"], use_container_width=True)
         render_inspection_summary(
@@ -493,7 +622,7 @@ with tab_photo:
             captured_time=display_time,
             latitude=pin_lat,
             longitude=pin_lon,
-            location_source=location_label,
+            location_source=photo_loc_source,
         )
 
 st.markdown("---")
