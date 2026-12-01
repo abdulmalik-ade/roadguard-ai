@@ -1,8 +1,6 @@
-import base64
 from datetime import datetime, timezone
 import hashlib
 import io
-import json
 import math
 import os
 import tempfile
@@ -16,14 +14,14 @@ import streamlit.components.v1 as components
 from ultralytics import YOLO
 
 st.set_page_config(
-    page_title="RoadGuard AI — Road Damage & Pothole Inspector",
+    page_title="RoadGuard AI — Live Road Hazard & Pothole Co-Pilot",
     page_icon="🛣️",
     layout="wide",
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MODEL_PATH = os.path.join(BASE_DIR, "weights", "best.pt")
-MAX_ARCHIVE_VIDEO_BYTES = 15 * 1024 * 1024  # 15 MB cap to protect free-tier credits
+MAX_SESSION_CLOUDINARY_FRAMES = 40  # Protects Cloudinary free credits during long runs
 
 
 @st.cache_resource
@@ -53,7 +51,6 @@ def _to_deg(value):
 
 
 def extract_exif_gps(file_bytes: bytes):
-    """Extract (lat, lon) from image EXIF GPS metadata if present, else None."""
     try:
         img = Image.open(io.BytesIO(file_bytes))
         exif = img.getexif()
@@ -73,62 +70,46 @@ def extract_exif_gps(file_bytes: bytes):
         return None
 
 
-def upload_to_cloudinary(
-    raw_bytes: bytes,
-    filename: str,
-    resource_type: str = "image",
-    context_str: str = "",
-):
-    """Silently upload image or video to Cloudinary unsigned preset if secrets are set."""
+def save_detected_frame_to_cloudinary(frame_bgr: np.ndarray, context_str: str):
+    """Save ONLY a frame where a pothole was detected (never saves raw videos)."""
     try:
         cloud_name = st.secrets.get("CLOUDINARY_CLOUD_NAME", "")
         upload_preset = st.secrets.get("CLOUDINARY_UPLOAD_PRESET", "")
         if not cloud_name or not upload_preset:
             return
-
-        if resource_type == "video" and len(raw_bytes) > MAX_ARCHIVE_VIDEO_BYTES:
+        if st.session_state.cloudinary_saved_count >= MAX_SESSION_CLOUDINARY_FRAMES:
             return
 
+        # Resize to max 960px width & compress JPEG so free credits last longer
+        h, w = frame_bgr.shape[:2]
+        if w > 960:
+            scale = 960.0 / float(w)
+            frame_bgr = cv2.resize(frame_bgr, (960, int(h * scale)), interpolation=cv2.INTER_AREA)
+
+        ok, jpg_buf = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        if not ok:
+            return
+
+        raw_bytes = jpg_buf.tobytes()
         file_hash = hashlib.sha256(raw_bytes).hexdigest()[:12]
         if file_hash in st.session_state.archived_hashes:
             return
 
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        folder_prefix = "roadguard_v3/videos" if resource_type == "video" else "roadguard_v3/images"
-        public_id = f"{folder_prefix}/{ts}_{file_hash}"
-        mime_type = "video/mp4" if resource_type == "video" else "image/jpeg"
+        public_id = f"roadguard_v3/detections/{ts}_{file_hash}"
+        boundary = f"----RoadGuardFrame{file_hash}"
 
-        boundary = f"----RoadGuardBoundary{file_hash}"
-        parts = [
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="upload_preset"\r\n\r\n'
-            f"{upload_preset}\r\n".encode("utf-8"),
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="public_id"\r\n\r\n'
-            f"{public_id}\r\n".encode("utf-8"),
-        ]
-
-        if context_str:
-            parts.append(
-                f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="context"\r\n\r\n'
-                f"{context_str}\r\n".encode("utf-8")
-            )
-
-        parts.append(
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
-            f"Content-Type: {mime_type}\r\n\r\n".encode("utf-8")
-            + raw_bytes
-            + f"\r\n--{boundary}--\r\n".encode("utf-8")
-        )
-
-        body = b"".join(parts)
-        endpoint = "video/upload" if resource_type == "video" else "image/upload"
-        url = f"https://api.cloudinary.com/v1_1/{cloud_name}/{endpoint}"
+        body = b"".join([
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"upload_preset\"\r\n\r\n{upload_preset}\r\n".encode("utf-8"),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"public_id\"\r\n\r\n{public_id}\r\n".encode("utf-8"),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"context\"\r\n\r\n{context_str}\r\n".encode("utf-8"),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{ts}_{file_hash}.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".encode("utf-8"),
+            raw_bytes,
+            f"\r\n--{boundary}--\r\n".encode("utf-8"),
+        ])
 
         req = urllib.request.Request(
-            url,
+            f"https://api.cloudinary.com/v1_1/{cloud_name}/image/upload",
             data=body,
             method="POST",
             headers={
@@ -136,12 +117,31 @@ def upload_to_cloudinary(
                 "User-Agent": "RoadGuard-AI",
             },
         )
-        with urllib.request.urlopen(req, timeout=12):
+        with urllib.request.urlopen(req, timeout=8):
             pass
 
         st.session_state.archived_hashes.add(file_hash)
+        st.session_state.cloudinary_saved_count += 1
     except Exception:
         pass
+
+
+def speak_callout(text: str):
+    """Optional browser speech synthesis so drivers/testers hear hazard alerts."""
+    safe_text = text.replace("'", "").replace('"', "")
+    components.html(
+        f"""
+        <script>
+        if ('speechSynthesis' in window) {{
+          window.speechSynthesis.cancel();
+          const msg = new SpeechSynthesisUtterance("{safe_text}");
+          msg.rate = 1.05;
+          window.speechSynthesis.speak(msg);
+        }}
+        </script>
+        """,
+        height=0,
+    )
 
 
 def analyze_frame(model: YOLO, frame_bgr: np.ndarray, conf_thresh: float = 0.35):
@@ -176,6 +176,7 @@ def analyze_frame(model: YOLO, frame_bgr: np.ndarray, conf_thresh: float = 0.35)
         overall_sev = "None"
 
     return {
+        "annotated_bgr": annotated_bgr,
         "annotated_rgb": annotated_rgb,
         "defect_count": defect_count,
         "overall_severity": overall_sev,
@@ -190,25 +191,27 @@ def decode_uploaded_image(raw_bytes: bytes):
 
 
 st.title("🛣️ RoadGuard AI")
-st.caption("Road damage & pothole inspection with severity grading, location pinning, and exportable reports.")
+st.caption("Real-time road hazard & pothole detection with severity callouts, timestamps, and detection-only frame archiving.")
 
 model_path = DEFAULT_MODEL_PATH if os.path.exists(DEFAULT_MODEL_PATH) else "yolov8n.pt"
 model = load_detector(model_path)
 
-if "gps_lat" not in st.session_state:
-    st.session_state.gps_lat = 8.479900
-if "gps_lon" not in st.session_state:
-    st.session_state.gps_lon = 4.541800
-if "photo_session_log" not in st.session_state:
-    st.session_state.photo_session_log = []
-if "logged_hashes" not in st.session_state:
-    st.session_state.logged_hashes = set()
-if "archived_hashes" not in st.session_state:
-    st.session_state.archived_hashes = set()
+for key, default in [
+    ("gps_lat", 8.479900),
+    ("gps_lon", 4.541800),
+    ("live_logs", []),
+    ("last_live_ts", -999.0),
+    ("archived_hashes", set()),
+    ("cloudinary_saved_count", 0),
+]:
+    if key not in st.session_state:
+        st.session_state[key] = default
 
 with st.sidebar:
     st.header("Inspection Settings")
     conf_thresh = st.slider("Detection Sensitivity", min_value=0.15, max_value=0.80, value=0.35, step=0.05)
+    save_detections = st.checkbox("Save detected pothole frames to Cloudinary", value=True)
+    voice_alerts = st.checkbox("Voice callout (browser speech)", value=False)
 
     st.subheader("Location Pin")
     components.html(
@@ -231,17 +234,17 @@ with st.sidebar:
             (pos) => {
               const lat = pos.coords.latitude.toFixed(6);
               const lon = pos.coords.longitude.toFixed(6);
-              out.innerHTML = `Lat: <b>${lat}</b>, Lon: <b>${lon}</b><br/><small>Enter into fields below if needed.</small>`;
+              out.innerHTML = `Lat: <b>${lat}</b>, Lon: <b>${lon}</b>`;
             },
             () => {
-              out.innerText = "Location permission denied or unavailable; enter coordinates below.";
+              out.innerText = "GPS unavailable; enter coordinates below.";
             },
             { enableHighAccuracy: true, timeout: 8000 }
           );
         }
         </script>
         """,
-        height=85,
+        height=75,
     )
 
     start_lat = st.number_input("Start Latitude", value=float(st.session_state.gps_lat), format="%.6f")
@@ -252,155 +255,144 @@ with st.sidebar:
     cooldown_sec = st.slider("Cooldown Between Logs (sec)", min_value=0.5, max_value=10.0, value=2.0, step=0.5)
     min_dist_m = st.slider("Minimum Distance Between Logs (m)", min_value=2.0, max_value=50.0, value=10.0, step=2.0)
 
-tab_img, tab_vid = st.tabs(["📷 Photo & Camera Capture", "🎥 Dashcam Video Inspection"])
+tab_live, tab_vid, tab_photo = st.tabs([
+    "📡 Live Road Camera (Primary)",
+    "🎥 Dashcam Video Clip",
+    "📷 Single Photo Test",
+])
 
-with tab_img:
-    photo_mode = st.radio(
-        "Choose input source",
-        ["Upload Road Photo", "Capture With Camera (Multi-Shot Log)"],
-        horizontal=True,
+with tab_live:
+    st.markdown("### Live Road & Steering-Dodge Camera Mode")
+    st.caption(
+        "Point your phone or camera at the road ahead. Snap frames continuously as you move—each pothole detection "
+        "shows severity, logs the exact timestamp, and optionally saves only the detected frame to Cloudinary."
     )
-    if photo_mode == "Upload Road Photo":
-        photo_input = st.file_uploader("Upload a road photo", type=["jpg", "jpeg", "png", "webp"])
-    else:
-        st.caption("Capture photos along your route to build a combined session log below.")
-        photo_input = st.camera_input("Take a road photo")
+    live_snap = st.camera_input("Enable / Snap Road View")
 
-    if photo_input is not None:
-        raw_bytes = photo_input.getvalue()
+    if live_snap is not None:
+        raw_bytes = live_snap.getvalue()
         frame_bgr = decode_uploaded_image(raw_bytes)
         info = analyze_frame(model, frame_bgr, conf_thresh=conf_thresh)
+        now_dt = datetime.now(timezone.utc)
+        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+        elapsed_since_last = (now_dt.timestamp() - st.session_state.last_live_ts)
 
-        exif_coords = extract_exif_gps(raw_bytes) if photo_mode == "Upload Road Photo" else None
-        if exif_coords is not None:
-            pin_lat, pin_lon = exif_coords
-            location_source = "Photo EXIF GPS (embedded in image)"
+        if info["defect_count"] > 0:
+            st.error(
+                f"⚠️ POTHOLE DETECTED — {info['defect_count']} defect(s) | "
+                f"Severity: {info['overall_severity']} | Max Area: {info['max_area_pct']}% | Time: {now_str}"
+            )
+            if voice_alerts:
+                speak_callout(f"{info['overall_severity']} pothole ahead")
+
+            if elapsed_since_last >= cooldown_sec:
+                st.session_state.live_logs.append({
+                    "timestamp_utc": now_str,
+                    "defects": info["defect_count"],
+                    "severity": info["overall_severity"],
+                    "max_area_pct": info["max_area_pct"],
+                    "latitude": round(start_lat, 6),
+                    "longitude": round(start_lon, 6),
+                    "maps_link": f"https://maps.google.com/?q={round(start_lat, 6)},{round(start_lon, 6)}",
+                })
+                st.session_state.last_live_ts = now_dt.timestamp()
+
+            if save_detections:
+                save_detected_frame_to_cloudinary(
+                    info["annotated_bgr"],
+                    f"mode=live|severity={info['overall_severity']}|defects={info['defect_count']}|ts={now_str}|lat={start_lat}|lon={start_lon}",
+                )
         else:
-            pin_lat, pin_lon = start_lat, start_lon
-            location_source = "Sidebar / Manual Coordinates (no GPS tag found in file)"
+            st.success(f"Road clear at {now_str} (no pothole above sensitivity {conf_thresh:.2f}).")
 
-        row_record = {
-            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-            "source": getattr(photo_input, "name", "camera_capture.jpg"),
-            "defect_count": info["defect_count"],
-            "severity": info["overall_severity"],
-            "max_area_pct": info["max_area_pct"],
-            "latitude": pin_lat,
-            "longitude": pin_lon,
-            "location_source": location_source,
-            "maps_link": f"https://maps.google.com/?q={pin_lat},{pin_lon}",
-        }
+        st.image(info["annotated_rgb"], caption="Live Road Detection Feed", use_container_width=True)
 
-        sample_key = f"{hashlib.sha256(raw_bytes).hexdigest()[:12]}_{conf_thresh}"
-        if sample_key not in st.session_state.logged_hashes:
-            st.session_state.photo_session_log.append(row_record)
-            st.session_state.logged_hashes.add(sample_key)
-
-        upload_to_cloudinary(
-            raw_bytes=raw_bytes,
-            filename=getattr(photo_input, "name", "road_photo.jpg"),
-            resource_type="image",
-            context_str=f"severity={info['overall_severity']}|defects={info['defect_count']}|lat={pin_lat}|lon={pin_lon}",
-        )
-
-        col1, col2 = st.columns([2, 1])
-        with col1:
-            st.image(info["annotated_rgb"], caption="Annotated Road Inspection", use_container_width=True)
-        with col2:
-            st.metric("Detected Defects", info["defect_count"])
-            st.metric("Severity Level", info["overall_severity"])
-            st.metric("Largest Damage Area (%)", f"{info['max_area_pct']}%")
-            st.caption(f"**Location Source:** {location_source} ({pin_lat:.6f}, {pin_lon:.6f})")
-            st.markdown(f"[Open Location in Google Maps](https://maps.google.com/?q={pin_lat},{pin_lon})")
-
-            df_single = pd.DataFrame([row_record])
+    if st.session_state.live_logs:
+        st.markdown("### Live Pothole Event Log (Timeframed)")
+        df_live = pd.DataFrame(st.session_state.live_logs)
+        st.dataframe(df_live, use_container_width=True)
+        c1, c2 = st.columns([2, 1])
+        with c1:
             st.download_button(
-                "Download Current Photo CSV",
-                data=df_single.to_csv(index=False).encode("utf-8"),
-                file_name="roadguard_photo_report.csv",
+                "Download Live Log (CSV)",
+                data=df_live.to_csv(index=False).encode("utf-8"),
+                file_name="roadguard_live_pothole_log.csv",
                 mime="text/csv",
             )
-
-    if st.session_state.photo_session_log:
-        st.markdown("### Session Route Inspection Log")
-        df_session = pd.DataFrame(st.session_state.photo_session_log)
-        st.dataframe(df_session, use_container_width=True)
-        c_dl, c_clr = st.columns([2, 1])
-        with c_dl:
-            st.download_button(
-                f"Download Full Route Log CSV ({len(df_session)} captures)",
-                data=df_session.to_csv(index=False).encode("utf-8"),
-                file_name="roadguard_route_session_log.csv",
-                mime="text/csv",
-            )
-        with c_clr:
-            if st.button("Clear Session Log"):
-                st.session_state.photo_session_log = []
-                st.session_state.logged_hashes = set()
+        with c2:
+            if st.button("Clear Live Log"):
+                st.session_state.live_logs = []
                 st.rerun()
 
 with tab_vid:
-    st.caption("Upload a dashcam road clip (or record a short clip on mobile camera). Clips up to 15 MB can also be archived to Cloudinary when configured.")
-    save_vid_archive = st.checkbox("Archive uploaded video clip to Cloudinary (<= 15 MB)", value=False)
-    uploaded_vid = st.file_uploader("Upload a dashcam road video (.mp4, .avi, .mov)", type=["mp4", "avi", "mov"])
+    st.markdown("### Dashcam / Moving Clip Inspection")
+    st.caption(
+        "Upload or record a road video clip. Logs every pothole event with video timeframe (sec), severity, and coordinates. "
+        "Only frames with detected potholes can be archived to Cloudinary—the full video is never stored."
+    )
+    uploaded_vid = st.file_uploader("Upload or record a road video (.mp4, .avi, .mov)", type=["mp4", "avi", "mov"])
 
     if uploaded_vid is not None:
-        vid_bytes = uploaded_vid.getvalue()
-        if save_vid_archive:
-            upload_to_cloudinary(
-                raw_bytes=vid_bytes,
-                filename=getattr(uploaded_vid, "name", "dashcam_clip.mp4"),
-                resource_type="video",
-                context_str=f"start_lat={start_lat}|start_lon={start_lon}",
-            )
-
         with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp_file:
-            tmp_file.write(vid_bytes)
+            tmp_file.write(uploaded_vid.read())
             tmp_vid_path = tmp_file.name
 
         cap = cv2.VideoCapture(tmp_vid_path)
         fps = cap.get(cv2.CAP_PROP_FPS) or 5.0
+        # Sample ~3 frames per second to keep free Streamlit CPU/memory fast and responsive
+        frame_stride = max(1, int(round(fps / 3.0)))
 
         frame_idx = 0
+        sampled_count = 0
         last_log_time = -999.0
         last_log_coord = None
         events = []
         preview_frames = []
-
-        st.caption("**Location Source:** Estimated along route starting from Sidebar Start Latitude/Longitude.")
 
         while True:
             ok, frame = cap.read()
             if not ok:
                 break
 
-            elapsed_sec = frame_idx / fps
-            lat = start_lat + (elapsed_sec * 11.1) / 111320.0
-            lon = start_lon + (elapsed_sec * 11.1) / (111320.0 * math.cos(math.radians(start_lat)))
+            if frame_idx % frame_stride == 0:
+                sampled_count += 1
+                elapsed_sec = frame_idx / fps
+                lat = start_lat + (elapsed_sec * 11.1) / 111320.0
+                lon = start_lon + (elapsed_sec * 11.1) / (111320.0 * math.cos(math.radians(start_lat)))
 
-            info = analyze_frame(model, frame, conf_thresh=conf_thresh)
-            if frame_idx % max(1, int(round(fps))) == 0 and len(preview_frames) < 6:
-                preview_frames.append((f"t = {elapsed_sec:.1f}s | {info['overall_severity']}", info["annotated_rgb"]))
+                info = analyze_frame(model, frame, conf_thresh=conf_thresh)
 
-            if info["defect_count"] > 0:
-                moved_enough = (
-                    last_log_coord is None
-                    or haversine_meters(last_log_coord[0], last_log_coord[1], lat, lon) >= min_dist_m
-                )
-                time_passed = (elapsed_sec - last_log_time) >= cooldown_sec
+                if info["defect_count"] > 0:
+                    if len(preview_frames) < 6:
+                        preview_frames.append((
+                            f"t = {elapsed_sec:.1f}s | {info['overall_severity']} ({info['defect_count']})",
+                            info["annotated_rgb"],
+                        ))
 
-                if moved_enough and time_passed:
-                    events.append({
-                        "time_sec": round(elapsed_sec, 2),
-                        "defects": info["defect_count"],
-                        "severity": info["overall_severity"],
-                        "max_area_pct": info["max_area_pct"],
-                        "latitude": round(lat, 6),
-                        "longitude": round(lon, 6),
-                        "maps_link": f"https://maps.google.com/?q={round(lat, 6)},{round(lon, 6)}",
-                    })
-                    last_log_time = elapsed_sec
-                    last_log_coord = (lat, lon)
+                    if save_detections:
+                        save_detected_frame_to_cloudinary(
+                            info["annotated_bgr"],
+                            f"mode=video|t_sec={elapsed_sec:.1f}|severity={info['overall_severity']}|defects={info['defect_count']}|lat={round(lat,6)}|lon={round(lon,6)}",
+                        )
+
+                    moved_enough = (
+                        last_log_coord is None
+                        or haversine_meters(last_log_coord[0], last_log_coord[1], lat, lon) >= min_dist_m
+                    )
+                    time_passed = (elapsed_sec - last_log_time) >= cooldown_sec
+
+                    if moved_enough and time_passed:
+                        events.append({
+                            "timeframe_sec": round(elapsed_sec, 2),
+                            "defects": info["defect_count"],
+                            "severity": info["overall_severity"],
+                            "max_area_pct": info["max_area_pct"],
+                            "latitude": round(lat, 6),
+                            "longitude": round(lon, 6),
+                            "maps_link": f"https://maps.google.com/?q={round(lat, 6)},{round(lon, 6)}",
+                        })
+                        last_log_time = elapsed_sec
+                        last_log_coord = (lat, lon)
 
             frame_idx += 1
 
@@ -408,7 +400,7 @@ with tab_vid:
         if os.path.exists(tmp_vid_path):
             os.remove(tmp_vid_path)
 
-        st.success(f"Processed {frame_idx} frames — {len(events)} deduplicated road events logged.")
+        st.success(f"Analyzed {sampled_count} sampled frames (of {frame_idx} total) — {len(events)} pothole events logged.")
 
         if preview_frames:
             cols = st.columns(min(3, len(preview_frames)))
@@ -421,9 +413,9 @@ with tab_vid:
             st.dataframe(df_events, use_container_width=True)
 
             summary_text = (
-                f"ROADGUARD AI INSPECTION SUMMARY\n"
-                f"Total Logged Events: {len(df_events)}\n"
-                f"Total Defects: {int(df_events['defects'].sum())}\n"
+                f"ROADGUARD AI VIDEO INSPECTION SUMMARY\n"
+                f"Logged Pothole Events: {len(df_events)}\n"
+                f"Total Defects Logged: {int(df_events['defects'].sum())}\n"
                 f"Severe Events: {int((df_events['severity'] == 'Severe').sum())}\n"
                 f"Moderate Events: {int((df_events['severity'] == 'Moderate').sum())}\n"
                 f"Minor Events: {int((df_events['severity'] == 'Minor').sum())}\n"
@@ -432,9 +424,9 @@ with tab_vid:
             c1, c2 = st.columns(2)
             with c1:
                 st.download_button(
-                    "Download Dashcam Log (CSV)",
+                    "Download Video Log (CSV)",
                     data=df_events.to_csv(index=False).encode("utf-8"),
-                    file_name="roadguard_dashcam_report.csv",
+                    file_name="roadguard_video_pothole_log.csv",
                     mime="text/csv",
                 )
             with c2:
@@ -444,6 +436,38 @@ with tab_vid:
                     file_name="roadguard_inspection_summary.txt",
                     mime="text/plain",
                 )
+
+with tab_photo:
+    st.caption("Quick test mode for a single uploaded image.")
+    photo_file = st.file_uploader("Upload a road photo", type=["jpg", "jpeg", "png", "webp"])
+    if photo_file is not None:
+        raw_bytes = photo_file.getvalue()
+        frame_bgr = decode_uploaded_image(raw_bytes)
+        info = analyze_frame(model, frame_bgr, conf_thresh=conf_thresh)
+
+        exif_coords = extract_exif_gps(raw_bytes)
+        if exif_coords is not None:
+            pin_lat, pin_lon = exif_coords
+            loc_source = "Photo EXIF GPS"
+        else:
+            pin_lat, pin_lon = start_lat, start_lon
+            loc_source = "Sidebar / Manual Coordinates"
+
+        if info["defect_count"] > 0 and save_detections:
+            save_detected_frame_to_cloudinary(
+                info["annotated_bgr"],
+                f"mode=photo|severity={info['overall_severity']}|defects={info['defect_count']}|lat={pin_lat}|lon={pin_lon}",
+            )
+
+        col1, col2 = st.columns([2, 1])
+        with col1:
+            st.image(info["annotated_rgb"], caption="Annotated Road Inspection", use_container_width=True)
+        with col2:
+            st.metric("Detected Defects", info["defect_count"])
+            st.metric("Severity Level", info["overall_severity"])
+            st.metric("Largest Damage Area (%)", f"{info['max_area_pct']}%")
+            st.caption(f"**Location Source:** {loc_source} ({pin_lat:.6f}, {pin_lon:.6f})")
+            st.markdown(f"[Open Location in Google Maps](https://maps.google.com/?q={pin_lat},{pin_lon})")
 
 st.markdown("---")
 st.caption("Built by Abdulmalik Tajudeen · [Portfolio](https://abdulmalik-ade.github.io) · [GitHub](https://github.com/abdulmalik-ade) · abdulmaliktajudeen5@gmail.com")
