@@ -499,5 +499,5 @@ with tab_photo:
 st.markdown("---")
 st.caption(
     "Built by Abdulmalik Tajudeen · [Portfolio](https://abdulmalik-ade.github.io) · "
-    "[GitHub](https://github.com/abdulmalik-ade) · [Gmail](abdulmaliktajudeen5@gmail.com)"
+    "[GitHub](https://github.com/abdulmalik-ade) · [Gmail](mailto:abdulmaliktajudeen5@gmail.com)"
 )
