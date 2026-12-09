@@ -2,23 +2,34 @@
 
 **Live Web App:** [https://road-guardai.streamlit.app/](https://road-guardai.streamlit.app/)
 
-RoadGuard AI is a lightweight computer vision web application built with **YOLOv8**, **OpenCV**, and **Streamlit** to detect road potholes, grade defect severity, pin GPS coordinates, and generate exportable inspection logs from both single road photos and dashcam video clips.
+RoadGuard AI is a lightweight computer vision web application built with **YOLOv8**, **OpenCV**, and **Streamlit** to detect road potholes, grade defect severity, pin GPS coordinates, and generate exportable inspection logs from recorded road clips, dashcam videos, and road photos.
 
 ---
 
 ## Key Features
 
-- **Multi-Source Road Inspection**
-  - **Photo & Camera Mode:** Upload road photos (`JPG`, `PNG`, `WEBP`) or capture directly via device camera.
-  - **Dashcam Video Mode:** Process `.mp4`, `.avi`, or `.mov` dashcam footage frame-by-frame with preview snapshots.
+- **Multi-Mode Road Inspection**
+  - **Video Recorder:** Record road clips directly in the browser (up to 60 seconds on the current hosting tier) with immediate download and inspection.
+  - **Video Upload:** Process `.mp4`, `.avi`, `.mov`, and `.webm` dashcam footage with sampled frame previews and timestamped event logs.
+  - **Photo Upload:** Inspect single road photos (`JPG`, `PNG`, `WEBP`) with EXIF GPS extraction.
 - **Automated Severity Grading**
   - Computes bounding-box area ratios relative to total frame dimensions and classifies each frame as **None**, **Minor** (`< 2%`), **Moderate** (`2% – 7%`), or **Severe** (`> 7%`).
-- **Location Pinning & Attribution**
-  - Automatically reads embedded **Photo EXIF GPS** tags when present, supports **Browser Device GPS** lookup, or falls back transparently to manual sidebar coordinates with direct **Google Maps** links.
+- **Voice Hazard Alerts**
+  - Optional browser speech synthesis (`Mute Voice Alerts` toggle) announces detected potholes and their severity level.
 - **Spatio-Temporal Dashcam Deduplication**
-  - Prevents duplicate logging of the same pothole across consecutive video frames using configurable **Cooldown Time (sec)** and **Haversine Minimum Distance (m)** thresholds.
-- **Exportable Maintenance Reports**
-  - Generates downloadable **CSV** logs (with defect counts, severity, coordinates, location source, and Google Maps links) and **TXT** inspection summaries.
+  - Prevents duplicate logging of the same pothole across consecutive video frames using configurable **Log Cooldown (sec)** and **Haversine Minimum Distance (m)** thresholds.
+- **Detection-Only Cloud Archiving & Exportable Reports**
+  - Optionally archives only frames containing detected potholes (capped per session) to Cloudinary for future dataset curation without storing full raw videos, and exports **CSV** inspection logs with direct Google Maps links.
+
+---
+
+## Location Attribution & Coordinate Estimation
+
+RoadGuard AI assigns coordinates to logged events based on the available input metadata:
+
+- **Photo EXIF GPS:** When an uploaded photo contains embedded GPS metadata, those exact coordinates are extracted and used.
+- **Device / Manual Pin:** When browser geolocation is permitted, the app syncs the active device coordinates; otherwise, it uses the latitude and longitude configured in the sidebar.
+- **Video Coordinate Estimation (Important Assumption):** Standard uploaded or browser-recorded video files in this pipeline do not carry per-frame GPS telemetry streams. During video analysis, RoadGuard AI estimates forward progression along a route by stepping coordinates outward from the starting pin assuming a constant travel speed of **11.1 m/s (~40 km/h)** based on elapsed video time (`frame_index / fps`). Video coordinates in exported CSVs should therefore be treated as **estimated route positions**, not direct per-frame GPS measurements.
 
 ---
 
